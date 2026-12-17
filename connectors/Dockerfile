@@ -1,0 +1,82 @@
+# syntax=docker/dockerfile:1.26
+
+# Trimmed, hardened Redpanda Connect build for Lago's ingest connectors.
+#
+# Replaces `FROM docker.redpanda.com/redpandadata/connect:4.78.0`, which ships
+# every Redpanda Connect component. Lago's configs use a handful, and the unused
+# ones brought their own CVEs: of the 14 critical / 30 high findings Wiz
+# reported on this image, every single one was a Go module compiled into the
+# vendor binary (detectionMethod=LIBRARY, zero OS packages) — including
+# amqp091-go (3 crit) and jackc/pgx (2 crit), for connectors nothing here
+# references. Swapping only the base image would have fixed none of them.
+#
+# So this builds the binary from source with just the components main.go
+# imports, on the lago-packages Wolfi bases.
+#
+# LICENSING: the components we link are Apache-2.0. Verified at v4.78.0 on
+# the implementing files — internal/impl/aws/input_sqs.go and
+# internal/impl/kafka both carry the Apache-2.0 header. internal/impl/gcp
+# (gcs.yml) re-checked at v4.120.0: every file is Apache-2.0, and its
+# enterprise/ subpackage is not imported by public/components/gcp. The repo is
+# dual-licensed (Apache-2.0 + Redpanda Community License) and declares no
+# repo-level licence, so re-check headers before adding a component.
+
+# BASE PIN: `:<YYYYMMDD>-r<run>@sha256:<index digest>`, an immutable
+# lago-packages publish. Docker builds from the digest, so a build is
+# reproducible. Renovate (getlago/lago-packages renovate/lago-bases) moves tag
+# and digest together when a newer base is published; the base refresh
+# rebuilds deployed tags with a newer RUNTIME_IMAGE in between.
+ARG BUILD_IMAGE=ghcr.io/getlago/connectors-build:20261215-r3627@sha256:497efaff9eb330e0e9ec4f7038b39937e4db5fa0591afe00021b66945af322d3
+ARG RUNTIME_IMAGE=ghcr.io/getlago/connectors-base:20261204-r2917@sha256:678245888775d1bf2998634dd0c7551cd3899392b21a17cd4295c479883fb2f1
+
+# go.mod pins Redpanda Connect and its modules; Renovate bumps them. Lint the
+# configs on a Connect bump (README).
+
+# Modules scanners flagged. The check below fails the build below these.
+ARG MIN_MODULE_VERSIONS="golang.org/x/crypto=v0.56.0 golang.org/x/net=v0.58.0 google.golang.org/grpc=v1.83.2 github.com/jackc/pgx/v5=v5.9.2 github.com/go-jose/go-jose/v4=v4.1.6"
+
+# ---------------------------------------------------------------------------
+# Build stage — a tiny module that imports only the components we run.
+# ---------------------------------------------------------------------------
+FROM ${BUILD_IMAGE} AS build
+
+ARG MIN_MODULE_VERSIONS
+
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download && go mod verify
+
+COPY main.go .
+
+# Fail the build if a flagged module resolves below its minimum, rather than
+# shipping an image that looks hardened and is not. `go list` reports the
+# version actually selected for the build, which is the only number that
+# matters. A module that is not in the build list is not linked: skip it.
+RUN set -eu; \
+    for mod in ${MIN_MODULE_VERSIONS}; do \
+      m=${mod%%=*}; want=${mod##*=}; \
+      if ! got=$(go list -m -f '{{.Version}}' "$m" 2>/dev/null); then \
+        echo "ok: $m not in the build list"; continue; \
+      fi; \
+      if [ "$(printf '%s\n%s\n' "$want" "$got" | sort -V | head -1)" != "$want" ]; then \
+        echo "ERROR: $m resolved to $got, below required $want" >&2; exit 1; \
+      fi; \
+      echo "ok: $m $got (>= $want)"; \
+    done
+
+# -trimpath drops local build paths; the ldflags strip debug info. Static by
+# construction — CGO_ENABLED=0 comes from the build base — which is why the
+# runtime image can ship without libc.
+RUN go build -trimpath -ldflags="-s -w" -o /redpanda-connect .
+
+# ---------------------------------------------------------------------------
+# Runtime — Wolfi, 3 packages, uid 65532, no shell and no package manager.
+# ---------------------------------------------------------------------------
+FROM ${RUNTIME_IMAGE}
+
+# Binary stays at / and the configs at the base's work-dir (/app) so the
+# existing pod commands keep working unchanged:
+#   command: [/redpanda-connect, run, ./sqs.yml]
+COPY --from=build /redpanda-connect /redpanda-connect
+COPY *.yml ./
